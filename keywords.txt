@@ -8,6 +8,7 @@
 
 BOTGyro	KEYWORD1
 BOTGyroKalman	KEYWORD1
+BOTGyroSPI	KEYWORD1
 
 #######################################
 # Methods and Functions (KEYWORD2)
@@ -22,6 +23,7 @@ resetFilters	KEYWORD2
 setODR	KEYWORD2
 setFullScale	KEYWORD2
 setI2CClock	KEYWORD2
+setSPIClock	KEYWORD2
 setCalibrationSamples	KEYWORD2
 setKalman	KEYWORD2
 getX	KEYWORD2

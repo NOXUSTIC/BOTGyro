@@ -19,6 +19,11 @@ Two interchangeable classes are provided: **`BOTGyro`** for I2C and **`BOTGyroSP
 
 - **Complete 6-axis access:** raw acceleration (g) and angular rate (dps), available immediately after `begin()` with no further configuration.
 - **Optional bias calibration:** removes the sensor's resting offset. Calibration includes disturbance validation; if the sensor is moved during the procedure, the result is rejected and the procedure is repeated.
+- **Temperature-compensated bias (2.2):** the library reads the sensor's built-in temperature and learns how the gyro bias changes with it, so a warm board stays as accurate as a cold one.
+- **Continuous bias tracking (2.2):** whenever the sensor is still, the bias is quietly re-learned, keeping it accurate for hours instead of only right after start-up.
+- **Accelerometer calibration (2.2):** a 6-pose procedure measures and removes the offset and scale error of each accelerometer axis.
+- **Mounting (level) calibration (2.2):** removes the effect of a sensor that is mounted slightly tilted, so turning no longer leaks into the pitch or roll rate.
+- **Save and restore calibration (2.2):** export everything the library has learned, store it in EEPROM or flash, and start fully calibrated without holding still.
 - **Optional adaptive Kalman filter:** applies strong smoothing while the sensor is stationary and responds rapidly during motion. The filter may be enabled or disabled at runtime.
 - **Optional orientation estimation:** computes pitch and roll using a complementary filter that fuses gyroscope and accelerometer data, producing angles that do not drift over time.
 - **Non-blocking operation:** the library does not use `delay()` and does not stall the main program loop.
@@ -178,6 +183,8 @@ void loop() {
 | **SerialCommander**    | Runtime commands (recalibrate, reset, change output format, display status) with human-readable, plotter, and CSV output modes.   |
 | **SelfBalancingRobot** | A two-wheel self-balancing robot. Tilt angle, obtained by fusing gyroscope and accelerometer data, drives a PID motor controller. |
 | **Orientation**        | General-purpose usage: raw data and fused pitch and roll, with calibration and filtering presented as optional.                   |
+| **CalibrateAndSave**   | Guided gyro, 6-pose accelerometer and level calibration, saved to EEPROM (AVR) or flash (ESP32) and restored on every start.      |
+| **DriftLogger**        | CSV log of temperature, rates, bias and learned temperature coefficients, for warm-up, drift and Allan-variance tests.            |
 
 ## API Reference
 
@@ -187,7 +194,7 @@ void loop() {
 | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bool begin()`                                      | Initialises I2C and the sensor. Returns `false` if the sensor is not detected.                                                                                                   |
 | `void setODR(float hz)`                             | Sets the output data rate (default `104`).                                                                                                                                       |
-| `void setFullScale(int32_t dps)`                    | Sets the angular-rate range: `250`, `500`, `1000`, or `2000` (default `2000`). A lower range provides finer resolution and reduced jitter but saturates at lower rotation rates. |
+| `void setFullScale(int32_t dps)`                    | Sets the angular-rate range: `125`, `250`, `500`, `1000`, or `2000` (default `500` since 2.2; was `2000`). A lower range provides finer resolution and reduced jitter but saturates at lower rotation rates. |
 | `void setI2CClock(uint32_t hz)`                     | Sets the I2C clock frequency (default `400000`). Use `100000` where wiring is long or unreliable.                                                                                |
 | `void setCalibrationSamples(uint16_t n)`            | Sets the number of samples averaged during calibration (default `600`).                                                                                                          |
 | `void setKalman(r, qMin, qMax, rampDps, deadzoneK)` | Configures the smoothing filter (see *Filter Tuning*).                                                                                                                           |
@@ -213,6 +220,48 @@ Calibration measures the sensor's resting offset so that it can be subtracted fr
 | `void startCalibration()`                    | Non-blocking. Progress is advanced by calls to `update()`. |
 | `bool isCalibrated()`                        | Indicates whether a valid calibration is currently held.   |
 
+### Temperature Compensation and Bias Tracking
+
+The gyro bias is modelled as `bias(T) = bias at calibration + coefficient x (T - calibration temperature)`, using the sensor's own temperature reading.
+
+| Method | Description |
+| --- | --- |
+| `void enableBiasTracking(bool en = true)` | Re-learns the bias, and its temperature coefficient, whenever the sensor is still. Off by default. Requires a prior `calibrate()` or `setCalibration()`. |
+| `void setBiasTracking(float timeConstantS, float stillDps = 0.2, uint16_t stillMs = 1000)` | How fast the bias follows (default 20 s), the smoothed rate below which the sensor counts as still, and how long it must be still before learning starts. |
+| `void setTempCoefficients(float kx, float ky, float kz)` | Sets the temperature coefficients (dps per degC) by hand, for example from a bench test. |
+
+The temperature coefficient is learned once still periods have occurred across a few degrees of temperature (for example while the board warms up after power-on). Rotation slower than `stillDps` cannot be distinguished from bias, so keep that threshold small.
+
+### Accelerometer Calibration
+
+Rest the sensor still on each of its six faces and call `captureAccelPose()` once per face. When all six are captured, `solveAccelCalibration()` computes and applies an offset and scale for each axis.
+
+| Method | Description |
+| --- | --- |
+| `int8_t captureAccelPose(uint16_t samples = 200)` | Captures the face currently pointing up. Returns a 6-bit mask of captured faces (`0x3F` = all), or `-1` if the sensor moved or no face is pointing up. Blocking. |
+| `uint8_t getAccelPoseMask()` | Faces captured so far (bit order `+X, -X, +Y, -Y, +Z, -Z`). |
+| `bool solveAccelCalibration()` | Applies the calibration. Requires all six poses. |
+| `void resetAccelCalibration()` | Removes the accelerometer calibration and captured poses. |
+
+### Mounting (Level) Calibration
+
+If the sensor is mounted slightly tilted, part of every turn shows up on the other axes. Hold the device in its reference ("level") position and call `calibrateLevel()`; afterwards rates, acceleration, pitch and roll are reported in the device's frame instead of the tilted sensor's frame.
+
+| Method | Description |
+| --- | --- |
+| `bool calibrateLevel(bool levelPitch = true, bool levelRoll = true, uint16_t samples = 200)` | Measures gravity and removes the selected tilt. For a balancing robot held at its balance point, `calibrateLevel(false, true)` removes only the sideways tilt. Blocking. |
+| `void setMount(float pitchDeg, float rollDeg)` / `void resetMount()` | Sets or clears the mounting correction directly. |
+| `float getMountPitch()`, `float getMountRoll()` | The current mounting correction, in degrees. |
+
+### Saving Calibration
+
+| Method | Description |
+| --- | --- |
+| `BOTGyroCalibration getCalibration()` | Everything learned: gyro bias, noise and temperature coefficients, accelerometer offset and scale, and mounting angles. |
+| `bool setCalibration(const BOTGyroCalibration &cal)` | Restores a saved calibration. Returns `false` if the record is not valid. |
+
+`BOTGyroCalibration` is a plain structure (76 bytes) that can be written with `EEPROM.put()` or `Preferences::putBytes()`. See the **CalibrateAndSave** example.
+
 ### Main Loop
 
 | Method                | Description                                                                        |
@@ -227,7 +276,7 @@ Calibration measures the sensor's resting offset so that it can be subtracted fr
 
 ### Acceleration Data (g)
 
-- `getAccelX()`, `getAccelY()`, `getAccelZ()`: raw acceleration, suitable for tilt calculations.
+- `getAccelX()`, `getAccelY()`, `getAccelZ()`: acceleration, suitable for tilt calculations. Includes the accelerometer and mounting calibration once those have been performed.
 - `setAccelFullScale(g)`: sets the range to `2`, `4`, `8`, or `16` (default `2`).
 
 ### Orientation (degrees)
@@ -242,7 +291,7 @@ Calibration measures the sensor's resting offset so that it can be subtracted fr
 
 ### Diagnostics
 
-`getState()`, `isRunning()`, `isCalibrating()`, `isFaulted()`, `stateString()`, `getSampleRate()`, `getBiasX/Y/Z()`, `getNoiseX/Y/Z()`
+`getState()`, `isRunning()`, `isCalibrating()`, `isFaulted()`, `stateString()`, `getSampleRate()`, `getBiasX/Y/Z()` (at the current temperature), `getNoiseX/Y/Z()`, `getTemperature()` (degC), `isStill()`, `getTempCoeffX/Y/Z()` (dps per degC)
 
 ## Filter Tuning
 
@@ -263,6 +312,15 @@ setKalman(r, qMin, qMax, rampDps, deadzoneK);
 Default configuration: `setKalman(0.10, 0.001, 0.20, 8.0, 4.0)`.
 
 Only the ratio of the process-noise values (`q`) to `r` is significant. It is therefore recommended to adjust `qMin` and `qMax` first and to leave the remaining parameters unchanged.
+
+## Changes in 2.2.0
+
+- New: temperature reading, temperature-compensated gyro bias, continuous bias tracking.
+- New: 6-pose accelerometer calibration, mounting (level) calibration, calibration save/restore.
+- New examples: **CalibrateAndSave**, **DriftLogger**.
+- Temperature, gyro and accelerometer are read in a single burst per sample.
+- `BOTGyro` and `BOTGyroSPI` now share one engine (`BOTGyroCore`), so every feature is available on both buses. The public API is unchanged.
+- The default gyro range is now +/-500 dps (was +/-2000), giving four times finer resolution. Call `setFullScale(2000)` for faster rotation.
 
 ## License
 
